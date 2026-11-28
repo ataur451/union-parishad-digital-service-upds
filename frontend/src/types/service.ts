@@ -10,11 +10,14 @@ export interface User {
   is_banned: boolean;
   is_active: boolean;
   created_at?: string;
+  last_login_at?: string | null;
 }
 
 export interface UserSession {
   id: string;
+  ip_address?: string | null;
   user_agent?: string | null;
+  is_active?: boolean;
   created_at: string;
   expires_at: string;
 }
@@ -51,6 +54,15 @@ export interface Group {
   owner_id: string;
   created_at: string;
   members?: GroupMember[];
+}
+
+export interface AdminModerationRecord {
+  id: string;
+  applicant_name: string;
+  nid_number: string;
+  service_type: string;
+  status: string;
+  created_at: string;
 }
 
 export type ServiceType =
@@ -122,4 +134,17 @@ export interface AuditLog {
   user_agent?: string | null;
   browser?: string | null;
   created_at: string;
+}
+
+export interface FailedLoginSummary {
+  ip_address: string | null;
+  account: string | null;
+  failed_attempts: number;
+  last_attempt_at: string | null;
+}
+
+export interface AdminUserDetail {
+  user: User;
+  sessions: UserSession[];
+  audit_logs: AuditLog[];
 }

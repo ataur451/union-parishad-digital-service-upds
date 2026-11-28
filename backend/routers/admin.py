@@ -206,9 +206,11 @@ def get_user_detail(
     target = db.query(User).filter_by(id=user_id).first()
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
-    sessions = db.query(UserSession).filter_by(user_id=target.id).order_by(
-        UserSession.created_at.desc()
-    ).all()
+    sessions = db.query(UserSession).filter(
+        UserSession.user_id == target.id,
+        UserSession.is_active.is_(True),
+        UserSession.expires_at > datetime.now(timezone.utc),
+    ).order_by(UserSession.created_at.desc()).all()
     groups = db.query(Group).outerjoin(
         GroupMember, Group.id == GroupMember.group_id
     ).filter(or_(
@@ -606,6 +608,18 @@ def export_csv(
             writer.writerow([_csv_value(getattr(row, field)) for field in (
                 "id", "applicant_name", "nid_number", "service_type", "status", "owner_id", "group_id", "assigned_to", "created_at"
             )])
+    elif kind == "groups":
+        writer.writerow(["id", "name", "owner_id", "description", "created_at"])
+        query = db.query(Group)
+        if search:
+            query = query.filter(Group.name.ilike(f"%{search.strip()}%"))
+        if owner_id:
+            query = query.filter(Group.owner_id == owner_id)
+        rows = query.order_by(Group.created_at.desc()).all()
+        for row in rows:
+            writer.writerow([_csv_value(getattr(row, field)) for field in (
+                "id", "name", "owner_id", "description", "created_at"
+            )])
     elif kind == "audit-logs":
         writer.writerow(["id", "user_id", "user_email", "action", "details", "ip_address", "user_agent", "created_at"])
         rows = _filtered_audit_logs(
@@ -617,7 +631,7 @@ def export_csv(
                 row.ip_address, row.browser, row.created_at,
             )])
     else:
-        raise HTTPException(status_code=404, detail="Export type must be users, applications, or audit-logs")
+        raise HTTPException(status_code=404, detail="Export type must be users, applications, groups, or audit-logs")
 
     save_admin_log(db, req, admin, "export_data", f"Exported {kind}; query={req.url.query}; rows={len(rows)}")
     db.commit()
