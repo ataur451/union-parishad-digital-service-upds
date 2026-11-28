@@ -1,10 +1,13 @@
 import type {
   Application,
+  AdminModerationRecord,
   ApplicationFormData,
   ApplicationStatus,
   AdminStats,
+  AdminUserDetail,
   AuditLog,
   AuthResponse,
+  FailedLoginSummary,
   Group,
   Role,
   User,
@@ -26,6 +29,7 @@ interface ApiUser {
   is_banned?: boolean;
   is_active?: boolean;
   created_at?: string;
+  last_login_at?: string | null;
 }
 
 interface ApiAuthResponse extends Omit<AuthResponse, 'user'> {
@@ -44,6 +48,7 @@ function normalizeUser(user: ApiUser): User {
     is_banned: isBanned,
     is_active: !isBanned,
     created_at: user.created_at,
+    last_login_at: user.last_login_at,
   };
 }
 
@@ -82,10 +87,10 @@ export function clearAuthSession(): void {
   localStorage.removeItem(USER_KEY);
 }
 
-async function apiFetch<T>(
+async function apiRequest(
   endpoint: string,
   options: RequestInit = {}
-): Promise<T> {
+): Promise<Response> {
   const token = localStorage.getItem(TOKEN_KEY);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -129,11 +134,35 @@ async function apiFetch<T>(
     );
   }
 
+  return response;
+}
+
+async function apiFetch<T>(
+  endpoint: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const response = await apiRequest(endpoint, options);
   if (response.status === 204) {
     return undefined as T;
   }
 
   return response.json() as Promise<T>;
+}
+
+async function apiFetchListWithTotal<T>(
+  endpoint: string
+): Promise<{ items: T[]; total: number }> {
+  const response = await apiRequest(endpoint);
+  const items = (await response.json()) as T[];
+  const totalCount = response.headers.get('X-Total-Count');
+  if (totalCount === null) {
+    throw new Error('The server did not include the result count.');
+  }
+  const total = Number(totalCount);
+  if (!Number.isSafeInteger(total) || total < 0) {
+    throw new Error('The server returned an invalid result count.');
+  }
+  return { items, total };
 }
 
 // ==================== Auth APIs ====================
@@ -347,9 +376,88 @@ export async function fetchAdminStats(): Promise<AdminStats> {
   return apiFetch<AdminStats>('/admin/stats');
 }
 
-export async function fetchAllUsers(): Promise<User[]> {
-  const users = await apiFetch<ApiUser[]>('/admin/users');
-  return users.map(normalizeUser);
+export async function fetchAdminUsers(params: {
+  search?: string;
+  role?: Role;
+  status?: 'active' | 'banned';
+  offset: number;
+  limit: number;
+}): Promise<{ users: User[]; total: number }> {
+  const query = new URLSearchParams({
+    offset: String(params.offset),
+    limit: String(params.limit),
+  });
+  if (params.search) query.set('search', params.search);
+  if (params.role) query.set('role', params.role);
+  if (params.status) query.set('is_banned', String(params.status === 'banned'));
+
+  const { items: users, total } = await apiFetchListWithTotal<ApiUser>(
+    `/admin/users?${query.toString()}`
+  );
+  return { users: users.map(normalizeUser), total };
+}
+
+export async function fetchAdminModerationRecords(params: {
+  search?: string;
+  status?: string;
+  serviceType?: string;
+  offset: number;
+  limit: number;
+}): Promise<{ records: AdminModerationRecord[]; total: number }> {
+  const query = new URLSearchParams({
+    offset: String(params.offset),
+    limit: String(params.limit),
+  });
+  if (params.search) query.set('search', params.search);
+  if (params.status) query.set('status', params.status);
+  if (params.serviceType) query.set('service_type', params.serviceType);
+
+  const { items, total } = await apiFetchListWithTotal<AdminModerationRecord>(
+    `/admin/applications?${query.toString()}`
+  );
+  return { records: items, total };
+}
+
+export async function fetchAdminModerationGroups(params: {
+  search?: string;
+  offset: number;
+  limit: number;
+}): Promise<{ groups: Group[]; total: number }> {
+  const query = new URLSearchParams({
+    offset: String(params.offset),
+    limit: String(params.limit),
+  });
+  if (params.search) query.set('search', params.search);
+
+  const { items, total } = await apiFetchListWithTotal<Group>(
+    `/admin/groups?${query.toString()}`
+  );
+  return { groups: items, total };
+}
+
+export async function bulkDeleteAdminRecords(ids: string[]): Promise<number> {
+  const result = await apiFetch<{ deleted: number }>('/admin/applications/bulk-delete', {
+    method: 'DELETE',
+    body: JSON.stringify({ ids }),
+  });
+  return result.deleted;
+}
+
+export async function bulkDeleteAdminGroups(ids: string[]): Promise<number> {
+  const result = await apiFetch<{ deleted: number }>('/admin/groups/bulk-delete', {
+    method: 'DELETE',
+    body: JSON.stringify({ ids }),
+  });
+  return result.deleted;
+}
+
+export async function fetchAdminUserDetail(
+  userId: number | string
+): Promise<AdminUserDetail> {
+  const detail = await apiFetch<Omit<AdminUserDetail, 'user'> & { user: ApiUser }>(
+    `/admin/users/${encodeURIComponent(String(userId))}`
+  );
+  return { ...detail, user: normalizeUser(detail.user) };
 }
 
 export async function updateUserRole(
@@ -372,4 +480,34 @@ export async function toggleUserStatus(userId: number | string): Promise<User> {
 
 export async function fetchAuditLogs(): Promise<AuditLog[]> {
   return apiFetch<AuditLog[]>('/admin/audit-logs');
+}
+
+export async function fetchFailedLoginSummary(): Promise<FailedLoginSummary[]> {
+  return apiFetch<FailedLoginSummary[]>('/admin/audit-logs/failed-logins');
+}
+
+export type AdminCsvKind = 'users' | 'applications' | 'groups' | 'audit-logs';
+
+export async function downloadAdminCsv(
+  kind: AdminCsvKind,
+  filters: Record<string, string | boolean | undefined> = {}
+): Promise<void> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value !== undefined && value !== '') {
+      query.set(key, String(value));
+    }
+  }
+  const queryString = query.toString();
+  const response = await apiRequest(
+    `/admin/export/${kind}${queryString ? `?${queryString}` : ''}`
+  );
+  const downloadUrl = URL.createObjectURL(await response.blob());
+  const link = document.createElement('a');
+  link.href = downloadUrl;
+  link.download = `${kind}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
 }
